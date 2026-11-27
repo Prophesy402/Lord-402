@@ -39,6 +39,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -636,12 +637,25 @@ async def start_sat_race(channel: discord.abc.Messageable, channel_id: int):
     race["sat_active"] = True
     save_race(channel_id, race)
 
-    await channel.send(
-        f"🛟 **Satellite mode is ON for {race['title']}!** Main-race spot calls are paused "
-        f"with **{remaining}** spot(s) still open.\n"
-        f"Host: run `/racesat` right here in this thread to open the satellite race "
-        f"(code, total spots, image, and notes) — spot calls here will reopen once it's finished."
-    )
+    per_spot = spot_cost(race)
+    value = per_spot * remaining
+    options = quick_sat_options(remaining, per_spot) if per_spot else []
+    if options and abs(value - round(value)) < 1e-6:
+        picks = "\n".join(f"• **{sp}** spots at {MONEY}**{fmt_money(pr)}** each" for sp, pr in options)
+        await channel.send(
+            f"🛟 **Satellite mode is ON for {race['title']}!** Main-race spot calls are paused "
+            f"with **{remaining}** spot(s) still open — that's {MONEY}**{fmt_money(value)}** of value "
+            f"to race for.\n\n**Quick picks** (tap one, name it, done — same picture as the main race):\n{picks}\n\n"
+            f"Or run `/racesat` here for a custom set-up (own value, spots, picture).",
+            view=QuickSatView(channel_id, options, int(round(value))),
+        )
+    else:
+        await channel.send(
+            f"🛟 **Satellite mode is ON for {race['title']}!** Main-race spot calls are paused "
+            f"with **{remaining}** spot(s) still open.\n"
+            f"Host: run `/racesat` right here in this thread to open the satellite race "
+            f"(code, total spots, image, and notes) — spot calls here will reopen once it's finished."
+        )
 
 
 async def handle_confirm(message: discord.Message):
@@ -1401,29 +1415,60 @@ async def duck_open_sat(
     # posting the announcement + thread can take longer than that, so defer
     # now and follow up once everything's actually created.
     await interaction.response.defer()
+    thread = await open_sat_thread(
+        main_channel, main_race, interaction.user, code.strip(), total_spots, int(value),
+        image_file=await image.to_file(), image_url=image.url, notes=notes,
+        ticket_name=ticket_name,
+    )
+    if thread is None:
+        await interaction.followup.send(
+            "I don't have permission to create threads here — the bot needs the "
+            "**Create Public Threads** permission in this channel.",
+            ephemeral=True,
+        )
+        return
+    await interaction.followup.send(f"Satellite race thread created: {thread.mention}")
 
+
+async def open_sat_thread(
+    main_channel: discord.Thread,
+    main_race: dict,
+    host: discord.abc.User,
+    code: str,
+    total_spots: int,
+    value: int,
+    *,
+    image_file: discord.File | None,
+    image_url: str | None,
+    notes: str | None,
+    ticket_name: str | None = None,
+) -> discord.Thread | None:
+    """Posts the satellite announcement in the parent channel, spins up its thread,
+    links it to the main race and starts the spot-call countdown. Shared by
+    /racesat and the quick-pick buttons. Returns None if threads can't be made."""
     sat_race = new_race(
-        code.strip(),
+        code,
         total_spots,
         main_race["opened_by"],
         ticket_label=ticket_name.strip() if ticket_name else "spot",
-        image_url=image.url,
+        image_url=image_url,
         value=int(value),
     )
     sat_race["is_sat"] = True
     sat_race["sat_parent_id"] = str(main_channel.id)
 
     unit = unit_label(sat_race)
-    image_file = await image.to_file()
-    parent_channel = interaction.channel.parent
-
-    announcement = await parent_channel.send(
+    parent_channel = main_channel.parent
+    text = (
         f"🛟 **Satellite race {sat_race['title']} is open!** {total_spots} {unit}(s) at "
         f"{MONEY}**{fmt_money(spot_cost(sat_race))}** each — top finishers move into **{main_race['title']}**.\n"
-        f"Hosted by {interaction.user.mention}.\n"
-        f"Call {unit}s by typing **X**+number, e.g. `X2` or `X3`.",
-        file=image_file,
+        f"Hosted by {host.mention}.\n"
+        f"Call {unit}s by typing **X**+number, e.g. `X2` or `X3`."
     )
+    if image_file is not None:
+        announcement = await parent_channel.send(text, file=image_file)
+    else:
+        announcement = await parent_channel.send(text)
 
     try:
         thread = await announcement.create_thread(
@@ -1431,15 +1476,10 @@ async def duck_open_sat(
             auto_archive_duration=1440,
         )
     except discord.Forbidden:
-        await interaction.followup.send(
-            "I don't have permission to create threads here — the bot needs the "
-            "**Create Public Threads** permission in this channel.",
-            ephemeral=True,
-        )
-        return
+        return None
 
     if notes and notes.strip():
-        await _post_notes(thread, sat_race, notes.strip(), interaction.user.display_name)
+        await _post_notes(thread, sat_race, notes.strip(), host.display_name)
     await post_roster(thread, sat_race)
 
     save_race(thread.id, sat_race)
@@ -1451,7 +1491,103 @@ async def duck_open_sat(
     main_race["sat_thread_id"] = str(thread.id)
     save_race(main_channel.id, main_race)
 
-    await interaction.followup.send(f"Satellite race thread created: {thread.mention}")
+    asyncio.create_task(_run_spot_call_countdown(thread, SPOT_CALL_DELAY_SECONDS))
+    return thread
+
+
+# ---------- quick satellite set-ups (buttons under "Satellite mode is ON") ----------
+# The satellite is always worth exactly what's left on the main board (40 spots
+# at 2.5 = 100). The host only picks how many satellite spots to sell that
+# value in: fewer spots = pricier, more spots = cheaper and more players.
+
+QUICK_SAT_MULTIPLIERS = (1.25, 2, 2.5, 4, 5, 8, 10)
+
+
+def quick_sat_options(remaining: int, per_spot: float) -> list[tuple[int, float]]:
+    """[(spots, price_each), ...] — up to 4 clean splits of the remaining value."""
+    value = remaining * per_spot
+    out: list[tuple[int, float]] = []
+    for m in QUICK_SAT_MULTIPLIERS:
+        spots = int(round(remaining * m))
+        if spots < 2 or spots > MAX_RACE_SIZE:
+            continue
+        price = value / spots
+        if abs(price * 100 - round(price * 100)) > 1e-6 or price < 0.25:
+            continue       # only prices that land on whole cents
+        if any(sp == spots for sp, _ in out):
+            continue
+        out.append((spots, price))
+    return out[:4]
+
+
+class QuickSatButton(discord.ui.Button):
+    def __init__(self, main_channel_id: int, spots: int, price: float, value: int):
+        super().__init__(label=f"{spots} spots @ {fmt_money(price)}", emoji="🛟",
+                         style=discord.ButtonStyle.primary)
+        self.main_channel_id, self.spots, self.value = main_channel_id, spots, value
+
+    async def callback(self, interaction: discord.Interaction):
+        race = get_race(self.main_channel_id)
+        if not race or race["status"] != "open" or not race.get("sat_active"):
+            await interaction.response.send_message("Satellite mode isn't on for this race anymore.", ephemeral=True)
+            return
+        if str(interaction.user.id) != race["opened_by"] and not is_duck_mod(interaction.user):
+            await interaction.response.send_message("Only the host or a duck mod can open the satellite.", ephemeral=True)
+            return
+        if race.get("sat_thread_id"):
+            await interaction.response.send_message(
+                f"A satellite race is already open: <#{race['sat_thread_id']}>.", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuickSatModal(self.main_channel_id, self.spots, self.value, race))
+
+
+class QuickSatModal(discord.ui.Modal, title="Open satellite race"):
+    def __init__(self, main_channel_id: int, spots: int, value: int, race: dict):
+        super().__init__(timeout=300)
+        self.main_channel_id, self.spots, self.value = main_channel_id, spots, value
+        self.name_input = discord.ui.TextInput(label="Satellite race name", default=f"{race['code']}-SAT",
+                                               max_length=40)
+        self.add_item(self.name_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        race = get_race(self.main_channel_id)
+        main_channel = interaction.channel
+        if not race or not isinstance(main_channel, discord.Thread) or race.get("sat_thread_id"):
+            await interaction.followup.send("Couldn't open the satellite — try `/racesat` instead.", ephemeral=True)
+            return
+        image_file = None
+        if race.get("image_url"):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(race["image_url"], timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                        if resp.status == 200:
+                            image_file = discord.File(io.BytesIO(await resp.read()), filename="sat.png")
+            except Exception:
+                image_file = None       # old attachment link expired: announce without the picture
+        notes = saved_pay(interaction.user.id) or race.get("notes") or "(no payment link yet)"
+        thread = await open_sat_thread(
+            main_channel, race, interaction.user, self.name_input.value.strip() or f"{race['code']}-SAT",
+            self.spots, self.value, image_file=image_file, image_url=race.get("image_url"), notes=notes,
+        )
+        if thread is None:
+            await interaction.followup.send("I can't create threads in this channel (need **Create Public Threads**).",
+                                            ephemeral=True)
+            return
+        await interaction.followup.send(f"Satellite race thread created: {thread.mention}", ephemeral=True)
+        try:
+            await main_channel.send(f"🛟 {interaction.user.mention} opened the satellite: {thread.mention} — "
+                                    f"**{self.spots}** spots at {MONEY}**{fmt_money(self.value / self.spots)}** each.")
+        except discord.HTTPException:
+            pass
+
+
+class QuickSatView(discord.ui.View):
+    def __init__(self, main_channel_id: int, options: list[tuple[int, float]], value: int):
+        super().__init__(timeout=3600)
+        for spots, price in options:
+            self.add_item(QuickSatButton(main_channel_id, spots, price, value))
+
 
     asyncio.create_task(_run_spot_call_countdown(thread, SPOT_CALL_DELAY_SECONDS))
 
