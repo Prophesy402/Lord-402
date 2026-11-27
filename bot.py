@@ -114,6 +114,136 @@ def save_race(channel_id: int, race: dict | None) -> None:
     else:
         data[key] = race
     _save_all(data)
+    if race and race.get("roster_message_id"):
+        _schedule_roster_refresh(int(channel_id))
+
+
+# ---------- live roster (pinned at the top of the thread) ----------
+# One message per race that lists everyone, which spot numbers they hold and
+# how many, with a mark that flips to ✅ once their sip is confirmed. Spot
+# numbers are handed out in call order: the first X3 is spots 1-3, and so on.
+
+_roster_tasks: dict[int, asyncio.Task] = {}
+
+
+def spot_numbers(race: dict) -> dict[str, list[int]]:
+    """user_id -> the spot numbers they hold, in call order."""
+    held: dict[str, list[int]] = {}
+    pos = 1
+    for e in race["entries"]:
+        held.setdefault(e["user_id"], []).extend(range(pos, pos + e["spots"]))
+        pos += e["spots"]
+    return held
+
+
+def fmt_spot_numbers(nums: list[int]) -> str:
+    """[34,35,36,37,38,41,42] -> '34-38, 41-42'."""
+    out: list[str] = []
+    for n in sorted(nums):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def sip_mark(race: dict, user_id: str) -> str:
+    if user_id in race["confirmed"]:
+        return "✅"
+    if user_id in race.get("sip_pending", []):
+        return "📨"
+    if user_id in race.get("vouched", []):
+        return "🤝"
+    return "⏳"
+
+
+def roster_text(race: dict) -> str:
+    unit = unit_label(race)
+    held = spot_numbers(race)
+    totals = entry_totals(race)
+    claimed = sum(totals.values())
+    names = participant_names(race)
+    lines = [f"🏁 **{race['title']}** — **{claimed} / {race['size']}** {unit}s claimed"]
+    if claimed >= race["size"]:
+        lines[0] += " · **FULL**"
+    done = sum(1 for uid in totals if uid in race["confirmed"])
+    if totals:
+        lines.append(f"💸 Sips confirmed: **{done} / {len(totals)}**")
+        lines.append("")
+    order = sorted(totals, key=lambda u: (-totals[u], list(totals).index(u)))
+    for uid in order:
+        esc_name = discord.utils.escape_markdown(names.get(uid, "?"))
+        lines.append(f"{sip_mark(race, uid)} {esc_name} ({fmt_spot_numbers(held[uid])}) {totals[uid]} total")
+    if totals:
+        lines.append("")
+        lines.append("✅ sipped · 📨 waiting on host · 🤝 vouched · ⏳ not yet")
+    text = "\n".join(lines)
+    if len(text) > 1950:
+        cut = text[:1900]
+        text = cut[: cut.rfind("\n")] + "\n… (list too long to show everyone)"
+    return text
+
+
+def _schedule_roster_refresh(channel_id: int) -> None:
+    """Coalesce bursts of saves into one edit, half a second later."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    old = _roster_tasks.get(channel_id)
+    if old and not old.done():
+        old.cancel()
+    _roster_tasks[channel_id] = loop.create_task(_refresh_roster_later(channel_id))
+
+
+async def _refresh_roster_later(channel_id: int) -> None:
+    try:
+        await asyncio.sleep(0.5)
+        await refresh_roster(channel_id)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        log.exception("Roster refresh failed for %s", channel_id)
+
+
+async def refresh_roster(channel_id: int) -> None:
+    race = get_race(channel_id)
+    if not race or not race.get("roster_message_id"):
+        return
+    try:
+        channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return
+    text = roster_text(race)
+    try:
+        msg = await channel.fetch_message(int(race["roster_message_id"]))
+        if msg.content != text:
+            await msg.edit(content=text)
+        return
+    except discord.NotFound:
+        pass
+    except discord.HTTPException:
+        return
+    # The pinned message was deleted: post a fresh one and track that instead.
+    await post_roster(channel, race, save_to=channel_id)
+
+
+async def post_roster(thread: discord.abc.Messageable, race: dict, save_to: int | None = None) -> None:
+    """Posts the roster message, pins it, and records its id on the race."""
+    try:
+        msg = await thread.send(roster_text(race))
+    except discord.HTTPException:
+        return
+    race["roster_message_id"] = str(msg.id)
+    try:
+        await msg.pin(reason="Duck race roster")
+    except discord.HTTPException:
+        pass            # no Manage Messages permission: it still works, just not pinned
+    if save_to is not None:
+        data = _load_all()
+        if str(save_to) in data:
+            data[str(save_to)]["roster_message_id"] = race["roster_message_id"]
+            _save_all(data)
 
 
 def new_race(
@@ -148,6 +278,7 @@ def new_race(
         "sat_parent_id": None,    # if is_sat, the channel/thread id of the race it feeds into
         "notes": None,             # current host-notes text, if any
         "notes_message_id": None,  # id of the "Host notes" message in the thread, for editing
+        "roster_message_id": None, # id of the pinned "who has which spots" message, kept up to date
     }
 
 
@@ -1187,6 +1318,7 @@ async def duck_open(
 
     if notes and notes.strip():
         await _post_notes(thread, race, notes.strip(), interaction.user.display_name)
+    await post_roster(thread, race)
 
     save_race(thread.id, race)
 
@@ -1308,6 +1440,7 @@ async def duck_open_sat(
 
     if notes and notes.strip():
         await _post_notes(thread, sat_race, notes.strip(), interaction.user.display_name)
+    await post_roster(thread, sat_race)
 
     save_race(thread.id, sat_race)
 
