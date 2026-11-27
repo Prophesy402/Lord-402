@@ -1589,9 +1589,6 @@ class QuickSatView(discord.ui.View):
             self.add_item(QuickSatButton(main_channel_id, spots, price, value))
 
 
-    asyncio.create_task(_run_spot_call_countdown(thread, SPOT_CALL_DELAY_SECONDS))
-
-
 LAST_ONE_LEFT_ROASTS = [
     "⏳ Everyone is waiting on you, {name}. Are you broke? 💀",
     "💀 Everybody is waiting on you, {name}. Blink twice if your bank account needs CPR.",
