@@ -101,6 +101,12 @@ the platform's own restart policy) so it comes back up if it crashes.
 - **State** is stored per-channel in `data/races.json`, so a race
   survives a bot restart. Only one race can be open per channel at a
   time — reset before opening a new one.
+- **Backup**: every save also writes `data/races.json.bak` (Fireball gets
+  `data/fireball.json.bak`). If the main file is damaged, the bot restores
+  it from the backup and keeps the damaged one as `.corrupt`. Both copies
+  are in `data/`, so on Railway attach a volume mounted at the bot's `data`
+  folder (usually `/app/data`), or a redeploy erases both.
+- **Tests**: `pip install pytest`, then `python -m pytest tests`.
 - **Spot calls** only work while a race is `open`. The bot rejects a
   call that would exceed the remaining spots and tells you how many are
   actually left.
