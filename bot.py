@@ -45,6 +45,8 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from storage import load_json, save_json
+
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -83,23 +85,17 @@ RESULT_MIN_LINES = 3
 
 # ---------- storage ----------
 
+# Rule for everything below: between get_race and save_race there must be no
+# `await`. While the bot waits on Discord, other players' calls and sips get
+# saved, and saving a race loaded before the wait would erase them. If a save is
+# needed after an await, load the race again first.
+
 def _load_all() -> dict:
-    if not DATA_PATH.exists():
-        return {}
-    try:
-        with DATA_PATH.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        log.exception("Failed to read %s, starting fresh", DATA_PATH)
-        return {}
+    return load_json(DATA_PATH)
 
 
 def _save_all(data: dict) -> None:
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = DATA_PATH.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    tmp_path.replace(DATA_PATH)
+    save_json(DATA_PATH, data)
 
 
 def get_race(channel_id: int) -> dict | None:
@@ -433,6 +429,9 @@ async def _apply_sat_results(sat_race: dict, sat_channel_id: int, raw_text: str)
 
     main_race["sat_active"] = False
     main_race["sat_thread_id"] = None
+    remaining_after = remaining_spots(main_race)
+    if remaining_after <= 0:
+        main_race["status"] = "pending"
     save_race(main_channel_id, main_race)
 
     try:
@@ -443,7 +442,6 @@ async def _apply_sat_results(sat_race: dict, sat_channel_id: int, raw_text: str)
         return
 
     unit = unit_label(main_race)
-    remaining_after = remaining_spots(main_race)
     added_mentions = (
         ", ".join(f"<@{uid}> ({c} {unit}(s))" for uid, c in win_counts.items())
         if win_counts
@@ -456,8 +454,6 @@ async def _apply_sat_results(sat_race: dict, sat_channel_id: int, raw_text: str)
         note = f"\n⚠️ Couldn't match to a SAT entrant: {shown}{more}"
 
     if remaining_after <= 0:
-        main_race["status"] = "pending"
-        save_race(main_channel_id, main_race)
         await rename_channel(main_channel, "PENDING", main_race["code"])
         await main_channel.send(
             f"🛟 **SAT results are in!** Added: {added_mentions}.{note}\n"
@@ -547,10 +543,21 @@ async def handle_spot_call(message: discord.Message, spots: int):
             "at": datetime.now(timezone.utc).isoformat(),
         }
     )
-    save_race(channel_id, race)
-
     totals = entry_totals(race)
     remaining_after = remaining_spots(race)
+    fraction_full = (race["size"] - remaining_after) / race["size"]
+    notify_sat = (
+        remaining_after > 0
+        and fraction_full >= SAT_THRESHOLD
+        and not race.get("sat_notified")
+        and not race.get("sat_active")
+    )
+    if notify_sat:
+        race["sat_notified"] = True
+    if remaining_after <= 0:
+        race["status"] = "pending"
+    save_race(channel_id, race)
+
     at_str = datetime.now().strftime("%I:%M:%S %p").lstrip("0")
 
     clamp_note = " (rounded down to what was left)" if clamped else ""
@@ -563,14 +570,7 @@ async def handle_spot_call(message: discord.Message, spots: int):
             mention_author=False,
         )
 
-        fraction_full = (race["size"] - remaining_after) / race["size"]
-        if (
-            fraction_full >= SAT_THRESHOLD
-            and not race.get("sat_notified")
-            and not race.get("sat_active")
-        ):
-            race["sat_notified"] = True
-            save_race(channel_id, race)
+        if notify_sat:
             await _notify_sat_threshold(message.channel, race)
     else:
         await message.reply(
@@ -579,8 +579,6 @@ async def handle_spot_call(message: discord.Message, spots: int):
             f"race is now full.",
             mention_author=False,
         )
-        race["status"] = "pending"
-        save_race(channel_id, race)
         await rename_channel(message.channel, "PENDING", race["code"])
 
         names = participant_names(race)
@@ -887,11 +885,32 @@ async def _send_numbered_list(
     await channel.send(text, file=file)
 
 
+_shuffling: set[int] = set()  # channels with a shuffle in progress
+
+
 async def run_race_shuffle(
     channel: discord.abc.Messageable,
     channel_id: int,
     requester_id: str | None = None,
     requester_is_admin: bool = False,
+):
+    """Builds and posts the shuffled order, one run at a time per race, so two
+    people typing !race together can't produce two different orders."""
+    if channel_id in _shuffling:
+        await channel.send("🎲 Already on it — one shuffle at a time.")
+        return
+    _shuffling.add(channel_id)
+    try:
+        await _run_race_shuffle(channel, channel_id, requester_id, requester_is_admin)
+    finally:
+        _shuffling.discard(channel_id)
+
+
+async def _run_race_shuffle(
+    channel: discord.abc.Messageable,
+    channel_id: int,
+    requester_id: str | None,
+    requester_is_admin: bool,
 ):
     race = get_race(channel_id)
     if not race:
@@ -953,6 +972,14 @@ async def run_race_shuffle(
             pass
         await asyncio.sleep(0.6)
 
+    # The shuffle took a few seconds, so pick up any sips made in the meantime.
+    entries = race["entries"]
+    race = get_race(channel_id)
+    if not race:
+        return  # reset while we were shuffling
+    if race["entries"] != entries:
+        await channel.send("⚠️ The entries changed during the shuffle, so it doesn't count. Run `!race` again.")
+        return
     race["shuffled_order"] = shuffled
     race["status"] = "shuffled"
     save_race(channel_id, race)
@@ -1188,6 +1215,7 @@ async def update_race_notes(interaction: discord.Interaction, race: dict, notes:
     """Edits the existing notes message in place, or posts a fresh one if it's gone.
     Responds to the interaction either way."""
     race["notes"] = notes
+    save_race(interaction.channel_id, race)
     new_text = _notes_text(race, interaction.user.display_name)
 
     edited = False
@@ -1205,7 +1233,11 @@ async def update_race_notes(interaction: discord.Interaction, race: dict, notes:
         # Original notes message is gone or was never posted — post a fresh one
         # and track that as the editable notes message going forward.
         await _post_notes(interaction.channel, race, notes, race.get("notes_author") or interaction.user.display_name)
-    save_race(interaction.channel_id, race)
+        latest = get_race(interaction.channel_id)
+        if latest:
+            latest["notes_author"] = race["notes_author"]
+            latest["notes_message_id"] = race["notes_message_id"]
+            save_race(interaction.channel_id, latest)
 
 
 class NotesModal(discord.ui.Modal, title="Edit host notes"):
@@ -1488,8 +1520,11 @@ async def open_sat_thread(
     sat_race["spot_calls_open_at"] = open_at.isoformat()
     save_race(thread.id, sat_race)
 
-    main_race["sat_thread_id"] = str(thread.id)
-    save_race(main_channel.id, main_race)
+    # Reload: people can sip in the main race while the thread is being made.
+    main_race = get_race(main_channel.id)
+    if main_race:
+        main_race["sat_thread_id"] = str(thread.id)
+        save_race(main_channel.id, main_race)
 
     asyncio.create_task(_run_spot_call_countdown(thread, SPOT_CALL_DELAY_SECONDS))
     return thread

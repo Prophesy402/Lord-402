@@ -48,6 +48,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from storage import load_json, save_json
+
 log = logging.getLogger("duckbot.fireball")
 
 DATA_PATH = Path(__file__).parent / "data" / "fireball.json"
@@ -287,24 +289,13 @@ class Store:
         self.data = self._load()
 
     def _load(self) -> dict:
-        data: dict = {}
-        if self.path.exists():
-            try:
-                with self.path.open("r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                log.exception("Could not read %s; starting fresh", self.path)
-                data = {}
+        data = load_json(self.path)
         data.setdefault("guilds", {})
         data.setdefault("boards", {})
         return data
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2)
-        tmp.replace(self.path)
+        save_json(self.path, self.data)
 
 
 # --------------------------------------------------------------------------
